@@ -395,6 +395,23 @@ public:
 static int osi;
 #endif /*DEBUGGING*/
 
+/* Build the name of the master control pipe of pty UNIT.  AppContainers
+   can't create pipes in the global namespace, so use the container-local
+   one there, like the pty's events and mutexes. */
+static char *
+master_ctl_name (char *buf, int unit)
+{
+  __small_sprintf (buf,
+#ifdef __MSYS__
+		   "\\\\.\\pipe\\%smsys-%S-pty%d-master-ctl",
+#else
+		   "\\\\.\\pipe\\%scygwin-%S-pty%d-master-ctl",
+#endif
+		   appcontainer_sid () ? "LOCAL\\" : "",
+		   &cygheap->installation_key, unit);
+  return buf;
+}
+
 void
 fhandler_pty_master::flush_to_slave ()
 {
@@ -902,12 +919,7 @@ fhandler_pty_slave::open (int flags, mode_t)
       pipe_reply repl;
       DWORD len;
 
-#ifdef __MSYS__
-      __small_sprintf (buf, "\\\\.\\pipe\\msys-%S-pty%d-master-ctl",
-#else
-      __small_sprintf (buf, "\\\\.\\pipe\\cygwin-%S-pty%d-master-ctl",
-#endif
-		       &cygheap->installation_key, get_minor ());
+      master_ctl_name (buf, get_minor ());
       termios_printf ("dup handles via master control pipe %s", buf);
       if (!CallNamedPipe (buf, &req, sizeof req, &repl, sizeof repl,
 			  &len, 500))
@@ -1169,13 +1181,7 @@ fhandler_pty_slave::reset_switch_to_nat_pipe (void)
 		  else
 		    {
 		      char pipe[MAX_PATH];
-		      __small_sprintf (pipe,
-#ifdef __MSYS__
-			       "\\\\.\\pipe\\msys-%S-pty%d-master-ctl",
-#else
-			       "\\\\.\\pipe\\cygwin-%S-pty%d-master-ctl",
-#endif
-			       &cygheap->installation_key, get_minor ());
+		      master_ctl_name (pipe, get_minor ());
 		      pipe_request req = { GET_HANDLES, GetCurrentProcessId () };
 		      pipe_reply repl;
 		      DWORD len;
@@ -1654,15 +1660,7 @@ fhandler_pty_slave::tcflush (int queue)
   if (queue == TCIFLUSH || queue == TCIOFLUSH)
     {
       char pipe[MAX_PATH];
-#ifdef __MSYS__
-      __small_sprintf (pipe,
-		       "\\\\.\\pipe\\msys-%S-pty%d-master-ctl",
-		       &cygheap->installation_key, get_minor ());
-#else
-      __small_sprintf (pipe,
-		       "\\\\.\\pipe\\cygwin-%S-pty%d-master-ctl",
-		       &cygheap->installation_key, get_minor ());
-#endif
+      master_ctl_name (pipe, get_minor ());
       pipe_request req = { FLUSH_INPUT, GetCurrentProcessId () };
       pipe_reply repl;
       DWORD n;
@@ -2118,12 +2116,7 @@ fhandler_pty_master::close (int flag)
 	  pipe_reply repl;
 	  DWORD len;
 
-#ifdef __MSYS__
-	  __small_sprintf (buf, "\\\\.\\pipe\\msys-%S-pty%d-master-ctl",
-#else
-	  __small_sprintf (buf, "\\\\.\\pipe\\cygwin-%S-pty%d-master-ctl",
-#endif
-			   &cygheap->installation_key, get_minor ());
+	  master_ctl_name (buf, get_minor ());
 	  acquire_output_mutex (mutex_timeout);
 	  if (master_ctl)
 	    {
@@ -3279,18 +3272,16 @@ fhandler_pty_master::setup ()
 
   /* Create master control pipe which allows the master to duplicate
      the pty pipe handles to processes which deserve it. */
-#ifdef __MSYS__
-  __small_sprintf (buf, "\\\\.\\pipe\\msys-%S-pty%d-master-ctl",
-#else
-  __small_sprintf (buf, "\\\\.\\pipe\\cygwin-%S-pty%d-master-ctl",
-#endif
-		   &cygheap->installation_key, unit);
+  master_ctl_name (buf, unit);
   master_ctl = CreateNamedPipe (buf, PIPE_ACCESS_DUPLEX
 				     | FILE_FLAG_FIRST_PIPE_INSTANCE,
 				PIPE_WAIT | PIPE_TYPE_MESSAGE
 				| PIPE_READMODE_MESSAGE
 				| PIPE_REJECT_REMOTE_CLIENTS,
-				1, 4096, 4096, 0, &sec_all_nih);
+				1, 4096, 4096, 0,
+				/* An AppContainer cannot open a pipe with a NULL DACL,
+				   not even its own. */
+				appcontainer_sid () ? &sec_none_nih : &sec_all_nih);
   if (master_ctl == INVALID_HANDLE_VALUE)
     {
       errstr = "pty master control pipe";
@@ -4175,13 +4166,7 @@ fhandler_pty_slave::transfer_input (tty::xfer_dir dir, HANDLE from, tty *ttyp,
   if (to == NULL)
     {
       char pipe[MAX_PATH];
-      __small_sprintf (pipe,
-#ifdef __MSYS__
-		       "\\\\.\\pipe\\msys-%S-pty%d-master-ctl",
-#else
-		       "\\\\.\\pipe\\cygwin-%S-pty%d-master-ctl",
-#endif
-		       &cygheap->installation_key, ttyp->get_minor ());
+      master_ctl_name (pipe, ttyp->get_minor ());
       pipe_request req = { GET_HANDLES, GetCurrentProcessId () };
       pipe_reply repl;
       DWORD len;
