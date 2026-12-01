@@ -484,10 +484,12 @@ fhandler_console::cons_master_thread (handle_set_t *p, tty *ttyp)
 	  while (cygwait (p->input_handle, (DWORD) 0) == WAIT_OBJECT_0
 		 && total_read < inrec_size)
 	    {
-	      DWORD len;
-	      ReadConsoleInputW (p->input_handle, input_rec + total_read,
-				 min (inrec_size - total_read, inrec_size),
-				 &len);
+	      DWORD len = 0;
+	      if (!ReadConsoleInputW (p->input_handle, input_rec + total_read,
+				      min (inrec_size - total_read, inrec_size),
+				      &len)
+		  || !len)
+		break;
 	      total_read += len;
 	    }
 	  release_attach_mutex ();
@@ -586,9 +588,14 @@ remove_record:
 	      n = 0;
 	      while (n < total_read)
 		{
-		  DWORD len;
-		  WriteConsoleInputW (p->input_handle, input_rec + n,
-				      min (total_read - n, inrec_size), &len);
+		  DWORD len = 0;
+		  if (!WriteConsoleInputW (p->input_handle, input_rec + n,
+					   min (total_read - n, inrec_size), &len)
+		      || !len)
+		    {
+		      release_attach_mutex ();
+		      goto skip_writeback;
+		    }
 		  n += len;
 		}
 	      release_attach_mutex ();
@@ -627,9 +634,14 @@ remove_record:
 	      while (cygwait (p->input_handle, (DWORD) 0) == WAIT_OBJECT_0
 		     && n < inrec_size)
 		{
-		  DWORD len;
-		  ReadConsoleInputW (p->input_handle, input_tmp + n,
-				     min (inrec_size - n, inrec_size), &len);
+		  DWORD len = 0;
+		  if (!ReadConsoleInputW (p->input_handle, input_tmp + n,
+					  min (inrec_size - n, inrec_size), &len)
+		      || !len)
+		    {
+		      release_attach_mutex ();
+		      goto skip_writeback;
+		    }
 		  n += len;
 		}
 	      release_attach_mutex ();
@@ -659,11 +671,13 @@ remove_record:
 			    DWORD l = 0;
 			    while (l < n)
 			      {
-				DWORD len;
-				WriteConsoleInputW (p->input_handle,
-						    input_tmp + l,
-						    min (n - l, inrec_size),
-						    &len);
+				DWORD len = 0;
+				if (!WriteConsoleInputW (p->input_handle,
+							 input_tmp + l,
+							 min (n - l, inrec_size),
+							 &len)
+				    || !len)
+				  break;
 				l += len;
 			      }
 			    release_attach_mutex ();
