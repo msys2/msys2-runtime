@@ -546,6 +546,26 @@ set_posix_access (mode_t attr, uid_t uid, gid_t gid,
 	return NULL;
     }
 
+  /* Windows only grants an AppContainer process access to an object if the
+     DACL allows it both for the user/groups and for the AppContainer SID.
+     Without an ACE for the AppContainer SID, other processes in the same
+     AppContainer could not open the pty at all.  So add one, granting the
+     union of the rights allowed by the ACEs above.  This never grants more
+     than those ACEs do, so the POSIX permissions still decide access. */
+  if (S_ISCHR (attr) && appcontainer_sid ())
+    {
+      ACCESS_ALLOWED_ACE *ace;
+
+      access = 0;
+      for (idx = 0; idx < acl->AceCount; ++idx)
+	if (NT_SUCCESS (RtlGetAce (acl, idx, (PVOID *) &ace))
+	    && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE)
+	  access |= ace->Mask;
+      if (!add_access_allowed_ace (acl, access, appcontainer_sid (), acl_len,
+				   NO_INHERITANCE))
+	return NULL;
+    }
+
   /* Set AclSize to computed value. */
   acl->AclSize = acl_len;
   debug_printf ("ACL-Size: %u", acl_len);
@@ -844,6 +864,11 @@ get_posix_access (PSECURITY_DESCRIPTOR psd,
 	    }
 	  continue;
 	}
+      /* Skip the AppContainer ACE added by set_posix_access for ptys, so
+	 stat, getfacl, chmod and chown don't show an extra entry.  Outside
+	 an AppContainer this is a no-op. */
+      if (S_ISCHR (attr) && ace_sid == appcontainer_sid ())
+	continue;
       if (ace_sid == owner_sid)
 	{
 	  type = USER_OBJ;

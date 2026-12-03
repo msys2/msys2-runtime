@@ -29,6 +29,7 @@ details. */
 #include "winf.h"
 #include "ntdll.h"
 #include "shared_info.h"
+#include "memory_layout.h"
 
 /* Add .exe to PROG if not already present and see if that exists.
    If not, return PROG (converted from posix to win32 rules if necessary).
@@ -557,10 +558,17 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 
       /* Depends on set call above.
 	 Some file types might need extra effort in the parent after CreateProcess
-	 and before copying the datastructures to the child.  So we have to start
-	 the child in suspend state, unfortunately, to avoid a race condition. */
+	 and before copying the datastructures to the child.  With forced or
+	 high-entropy ASLR, Cygwin children also need their cygheap range
+	 reserved before the loader runs.  So we have to start the child in
+	 suspend state, unfortunately, to avoid a race condition.  The child
+	 may be a different executable than this process, so check its own
+	 high-entropy VA flag rather than ours. */
+      bool aslr_risk = appcontainer_sid () || newargv.high_entropy_va;
+      debug_printf ("aslr_risk %d, child high-entropy VA %d", aslr_risk,
+		    newargv.high_entropy_va);
       if (!newargv.win16_exe
-	  && (!iscygwin () || mode != _P_OVERLAY
+	  && (!iscygwin () || mode != _P_OVERLAY || aslr_risk
 	      || ::cygheap->fdtab.need_fixup_before ()))
 	c_flags |= CREATE_SUSPENDED;
       /* If a native application should be spawned, we test here if the spawning
@@ -633,6 +641,8 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
       if (!iscygwin ())
 	init_console_handler (CTTY_IS_VALID (myself->ctty));
 
+      int heap_retries = 5;
+      int heap_errno = 0;
     loop:
       /* When ruid != euid we create the new process under the current original
 	 account and impersonate in child, this way maintaining the different
@@ -726,6 +736,39 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	    }
 	}
 
+      /* With forced or high-entropy ASLR, the child's initial allocations
+	 or loader allocations may land in the cygheap range.  Reserve it before
+	 the loader runs.  If it's already taken, retry with a new process.
+	 Otherwise fail the spawn rather than start a child without it. */
+      if (rc && aslr_risk && iscygwin () && (c_flags & CREATE_SUSPENDED)
+	  && !VirtualAllocEx (pi.hProcess, (PVOID) CYGHEAP_STORAGE_LOW,
+			      CYGHEAP_STORAGE_HIGH - CYGHEAP_STORAGE_LOW,
+			      MEM_RESERVE, PAGE_NOACCESS))
+	{
+	  DWORD err = GetLastError ();
+	  debug_printf ("cannot reserve cygheap in child, %E");
+	  /* TerminateProcess is asynchronous, so wait for the child to exit.
+	     If it can't be terminated, it stays suspended and is never
+	     resumed. */
+	  bool gone = (TerminateProcess (pi.hProcess, EXITCODE_RETRY)
+		       || WaitForSingleObject (pi.hProcess, 0) == WAIT_OBJECT_0)
+		      && WaitForSingleObject (pi.hProcess, 5000) == WAIT_OBJECT_0;
+	  if (!gone)
+	    system_printf ("cannot terminate suspended child %u, %E",
+			   pi.dwProcessId);
+	  CloseHandle (pi.hThread);
+	  CloseHandle (pi.hProcess);
+	  if (gone && err == ERROR_INVALID_ADDRESS && heap_retries-- > 0)
+	    {
+	      cygheap->unlock ();
+	      goto loop;
+	    }
+	  heap_errno = (err == ERROR_INVALID_ADDRESS)
+		       ? EAGAIN : geterrno_from_win_error (err, ENOMEM);
+	  SetLastError (err);
+	  rc = FALSE;
+	}
+
       if (mode != _P_OVERLAY)
 	SetHandleInformation (my_wr_proc_pipe, HANDLE_FLAG_INHERIT,
 			      HANDLE_FLAG_INHERIT);
@@ -735,7 +778,10 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	 messages].  */
       if (!rc)
 	{
-	  __seterrno ();
+	  if (heap_errno)
+	    set_errno (heap_errno);
+	  else
+	    __seterrno ();
 	  syscall_printf ("CreateProcess failed, %E");
 	  /* If this was a failed exec, restore the saved sendsig. */
 	  if (reset_sendsig)
@@ -1128,6 +1174,24 @@ spawnvpe (int mode, const char *file, const char * const *argv,
 		  argv, envp);
 }
 
+/* Whether the executable whose first SIZE bytes are mapped at BUF is linked
+   with high-entropy (64-bit) ASLR. */
+static bool
+image_has_high_entropy_va (const char *buf, DWORD size)
+{
+  PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER) buf;
+
+  if (size < sizeof (IMAGE_NT_HEADERS64) || dos->e_lfanew < 0
+      || (DWORD) dos->e_lfanew > size - sizeof (IMAGE_NT_HEADERS64))
+    return false;
+
+  PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64) (buf + dos->e_lfanew);
+  return nt->Signature == IMAGE_NT_SIGNATURE
+	 && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC
+	 && (nt->OptionalHeader.DllCharacteristics
+	     & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA);
+}
+
 int
 av::setup (const char *prog_arg, path_conv& real_path, const char *ext,
 	   int ac_in, const char *const *av_in, bool p_type_exec)
@@ -1224,8 +1288,13 @@ av::setup (const char *prog_arg, path_conv& real_path, const char *ext,
 		  unsigned off = (unsigned char) buf[0x18] | (((unsigned char) buf[0x19]) << 8);
 		  win16_exe = off < sizeof (IMAGE_DOS_HEADER);
 		  if (!win16_exe)
-		    real_path.set_cygexec (hook_or_detect_cygwin (buf, NULL,
-								  subsys, hm));
+		    {
+		      real_path.set_cygexec (hook_or_detect_cygwin (buf, NULL,
+								    subsys,
+								    hm));
+		      high_entropy_va = image_has_high_entropy_va (buf,
+								   size.LowPart);
+		    }
 		  else
 		    real_path.set_cygexec (false);
 		  UnmapViewOfFile (buf);

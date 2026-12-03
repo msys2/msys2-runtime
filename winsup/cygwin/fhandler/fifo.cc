@@ -145,13 +145,16 @@ fhandler_fifo::get_pipe_name ()
 {
   if (!pipe_name_buf)
     {
-      pipe_name.Length = CYGWIN_FIFO_PIPE_NAME_LEN * sizeof (WCHAR);
+      PCWSTR prefix = appcontainer_sid () ? L"LOCAL\\" : L"";
+      pipe_name.Length = (CYGWIN_FIFO_PIPE_NAME_LEN + wcslen (prefix))
+			 * sizeof (WCHAR);
       pipe_name.MaximumLength = pipe_name.Length + sizeof (WCHAR);
       pipe_name_buf = (PWCHAR) cmalloc_abort (HEAP_STR,
 					      pipe_name.MaximumLength);
       pipe_name.Buffer = pipe_name_buf;
-      __small_swprintf (pipe_name_buf, L"%S-fifo.%08x.%016X",
-			&cygheap->installation_key, get_dev (), get_ino ());
+      __small_swprintf (pipe_name_buf, L"%W%S-fifo.%08x.%016X",
+			prefix, &cygheap->installation_key, get_dev (),
+			get_ino ());
     }
   return &pipe_name;
 }
