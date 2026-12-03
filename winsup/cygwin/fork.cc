@@ -70,8 +70,8 @@ nt_fail (NTSTATUS status)
    where fork expects the parent's executable or the cygheap: AppContainers
    force ASLR on all images, and high-entropy ASLR may also place the
    loader's allocations in the cygheap range.  This only checks the current
-   process, which is exact for fork, but not for spawning a different
-   executable. */
+   process, which is exact for fork; spawn checks the child executable
+   instead. */
 bool
 has_aslr_risk ()
 {

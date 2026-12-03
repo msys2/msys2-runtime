@@ -561,8 +561,12 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	 and before copying the datastructures to the child.  With forced or
 	 high-entropy ASLR, Cygwin children also need their cygheap range
 	 reserved before the loader runs.  So we have to start the child in
-	 suspend state, unfortunately, to avoid a race condition. */
-      bool aslr_risk = has_aslr_risk ();
+	 suspend state, unfortunately, to avoid a race condition.  The child
+	 may be a different executable than this process, so check its own
+	 high-entropy VA flag rather than ours. */
+      bool aslr_risk = appcontainer_sid () || newargv.high_entropy_va;
+      debug_printf ("aslr_risk %d, child high-entropy VA %d", aslr_risk,
+		    newargv.high_entropy_va);
       if (!newargv.win16_exe
 	  && (!iscygwin () || mode != _P_OVERLAY || aslr_risk
 	      || ::cygheap->fdtab.need_fixup_before ()))
@@ -1170,6 +1174,24 @@ spawnvpe (int mode, const char *file, const char * const *argv,
 		  argv, envp);
 }
 
+/* Whether the executable whose first SIZE bytes are mapped at BUF is linked
+   with high-entropy (64-bit) ASLR. */
+static bool
+image_has_high_entropy_va (const char *buf, DWORD size)
+{
+  PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER) buf;
+
+  if (size < sizeof (IMAGE_NT_HEADERS64) || dos->e_lfanew < 0
+      || (DWORD) dos->e_lfanew > size - sizeof (IMAGE_NT_HEADERS64))
+    return false;
+
+  PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64) (buf + dos->e_lfanew);
+  return nt->Signature == IMAGE_NT_SIGNATURE
+	 && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC
+	 && (nt->OptionalHeader.DllCharacteristics
+	     & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA);
+}
+
 int
 av::setup (const char *prog_arg, path_conv& real_path, const char *ext,
 	   int ac_in, const char *const *av_in, bool p_type_exec)
@@ -1266,8 +1288,13 @@ av::setup (const char *prog_arg, path_conv& real_path, const char *ext,
 		  unsigned off = (unsigned char) buf[0x18] | (((unsigned char) buf[0x19]) << 8);
 		  win16_exe = off < sizeof (IMAGE_DOS_HEADER);
 		  if (!win16_exe)
-		    real_path.set_cygexec (hook_or_detect_cygwin (buf, NULL,
-								  subsys, hm));
+		    {
+		      real_path.set_cygexec (hook_or_detect_cygwin (buf, NULL,
+								    subsys,
+								    hm));
+		      high_entropy_va = image_has_high_entropy_va (buf,
+								   size.LowPart);
+		    }
 		  else
 		    real_path.set_cygexec (false);
 		  UnmapViewOfFile (buf);
