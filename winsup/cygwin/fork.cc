@@ -110,6 +110,8 @@ map_fork_executable (const PROCESS_INFORMATION &pi)
     return false;
   if (image == mapped)
     return true;
+  debug_printf ("child executable loaded at %p, remapping it at %p",
+		image, mapped);
 
   /* The register holding the initial thread's start address. */
 #if defined (__x86_64__)
