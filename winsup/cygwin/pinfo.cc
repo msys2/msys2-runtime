@@ -177,10 +177,16 @@ pinfo::status_exit (DWORD x)
 void
 pinfo::set_exit_code (DWORD x)
 {
-  if (x >= 0xc0000000UL)
+  LONG sig = InterlockedOr (&sigExeced, 0);
+  /* Windows' DefaultHandler exits with STATUS_CONTROL_C_EXIT for both
+     CTRL_C_EVENT and CTRL_BREAK_EVENT; preserve sigExeced (e.g. SIGTERM or
+     SIGQUIT) instead of mapping all console-break exits to SIGINT. */
+  if (x == (DWORD) STATUS_CONTROL_C_EXIT && self == myself && sig)
+    self->exitcode = EXITCODE_SET | sig;
+  else if (x >= 0xc0000000UL)
     self->exitcode = status_exit (x);
   else
-    self->exitcode = EXITCODE_SET | (sigExeced ?: (x & 0xff) << 8);
+    self->exitcode = EXITCODE_SET | (sig ?: (x & 0xff) << 8);
 }
 
 void
@@ -194,6 +200,10 @@ pinfo::maybe_set_exit_code_from_windows ()
       WaitForSingleObject (hProcess, INFINITE);	/* just to be safe, in case
 						   process hasn't quite exited
 						   after closing pipe */
+      /* Ensure wait_sig finishes updating sigExeced and sweeping the process
+	 tree in exceptions.cc before set_exit_code() consumes sigExeced. */
+      if (self == myself)
+	wait_for_exit_process_tree ();
       GetExitCodeProcess (hProcess, &x);
       set_exit_code (x);
     }

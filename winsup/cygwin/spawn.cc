@@ -941,15 +941,17 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	    __posix_spawn_sem_release (sem, 0);
 	  if (term_spawn_worker.need_cleanup ())
 	    {
-	      LONG prev_sigExeced = sigExeced;
+	      LONG prev_sigExeced = InterlockedOr (&sigExeced, 0);
 	      while (cygwait (pi.hProcess, 100) != WAIT_OBJECT_0)
 		/* If child process does not exit in predetermined time
 		   period, the process does not seem to be terminated by
 		   the signal sigExeced. Therefore, clear sigExeced here. */
-		prev_sigExeced =
-		  InterlockedCompareExchange (&sigExeced, 0, prev_sigExeced);
+		clear_sigExeced_if_idle (prev_sigExeced);
+	      wait_for_exit_process_tree ();
 	      term_spawn_worker.cleanup ();
 	    }
+	  else
+	    wait_for_exit_process_tree ();
 	  /* Make sure that ctrl_c_handler() is not on going. Calling
 	     init_console_handler(false) locks until returning from
 	     ctrl_c_handler(). This insures that setting sigExeced
