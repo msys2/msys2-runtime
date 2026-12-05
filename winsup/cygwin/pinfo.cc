@@ -448,7 +448,14 @@ pinfo::init (pid_t n, DWORD flag, HANDLE h0)
       if (flag & PID_NEW)
 	procinfo->start_time = time (NULL);
       if (created)
-	procinfo->pid = n;
+	{
+	  procinfo->pid = n;
+	  /* Persist caller-supplied process_state flags (PID_NOTCYGWIN and
+	     PID_NEW_PG from child_info_spawn::worker()) before
+	     create_winpid_symlink() exposes the entry. */
+	  InterlockedOr ((LONG *) &procinfo->process_state,
+			 (LONG) (flag & (PID_NOTCYGWIN | PID_NEW_PG)));
+	}
 
       h = h0;	/* Success! */
       break;
