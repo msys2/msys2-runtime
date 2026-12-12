@@ -685,14 +685,35 @@ release_at (PCWCHAR name, PVOID here)
    thing, we have to do a vanilla VirtualAlloc instead. One possible
    optimization might attempt a LoadLibraryExW first, in case it lands
    in the right place, but then we have to find a way of tracking
-   which dlls ended up needing VirtualAlloc after all.  */
+   which dlls ended up needing VirtualAlloc after all.
+
+   The parent usually reserved these ranges already, while the child was
+   still suspended (see reserve_space_in_child); accept those reservations.  */
 void
 dll_list::reserve_space ()
 {
+  MEMORY_BASIC_INFORMATION mbi;
+
   for (dll* d = dlls.istart (DLL_LOAD); d; d = dlls.inext ())
-    if (!VirtualAlloc (d->handle, d->image_size, MEM_RESERVE, PAGE_NOACCESS))
+    if (!VirtualAlloc (d->handle, d->image_size, MEM_RESERVE, PAGE_NOACCESS)
+	&& !(VirtualQuery (d->handle, &mbi, sizeof mbi)
+	     && mbi.AllocationBase == d->handle
+	     && mbi.AllocationProtect == PAGE_NOACCESS))
       fabort ("address space needed by '%W' (%p) is already occupied",
 	      d->modname, d->handle);
+}
+
+/* Called by the parent while the fork child is still suspended, before
+   Windows initializes the child and fills its low address space in an order
+   that differs from the parent's. */
+void
+dll_list::reserve_space_in_child (HANDLE child)
+{
+  for (dll* d = dlls.istart (DLL_LOAD); d; d = dlls.inext ())
+    if (!VirtualAllocEx (child, d->handle, d->image_size, MEM_RESERVE,
+			 PAGE_NOACCESS))
+      debug_printf ("cannot reserve %p for '%W' in child, %E",
+		    d->handle, d->modname);
 }
 
 /* Reload DLLs after a fork.  Iterates over the list of dynamically loaded

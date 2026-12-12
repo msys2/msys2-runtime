@@ -276,6 +276,8 @@ frok::parent (volatile char *stack_here)
      We do this here so that this information will be available
      in the parent and, when the stack is copied, in the child. */
   load_dlls = dlls.reload_on_fork && dlls.loaded_dlls;
+  if (load_dlls)
+    c_flags |= CREATE_SUSPENDED;
 
   forker_finished = CreateEvent (&sec_all, FALSE, FALSE, NULL);
   if (forker_finished == NULL)
@@ -389,11 +391,12 @@ frok::parent (volatile char *stack_here)
 	  goto cleanup;
 	}
 
+      if (load_dlls)
+	dlls.reserve_space_in_child (pi.hProcess);
       if (cygheap->fdtab.need_fixup_before ())
-	{
-	  cygheap->fdtab.fixup_before_fork (pi.dwProcessId);
-	  ResumeThread (pi.hThread);
-	}
+	cygheap->fdtab.fixup_before_fork (pi.dwProcessId);
+      if (c_flags & CREATE_SUSPENDED)
+	ResumeThread (pi.hThread);
 
       CloseHandle (pi.hThread);
       hchild = pi.hProcess;

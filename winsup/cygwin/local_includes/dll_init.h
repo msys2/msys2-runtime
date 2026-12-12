@@ -137,6 +137,7 @@ public:
   void init ();
   void load_after_fork (HANDLE);
   void reserve_space ();
+  void reserve_space_in_child (HANDLE);
   void load_after_fork_impl (HANDLE, dll* which, int retries);
   dll *find_by_modname (PCWCHAR modname);
   void populate_deps (dll* d);
