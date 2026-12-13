@@ -1054,9 +1054,12 @@ _dll_crt0 ()
 #else
 #error unimplemented for this target
 #endif
-	      /* We're on the new stack now.  Free up space taken by the former
-		 main thread stack and set DeallocationStack correctly. */
-	      VirtualFree (NtCurrentTeb ()->DeallocationStack, 0, MEM_RELEASE);
+	      /* We're on the new stack now.  Decommit the former main thread
+		 stack, but keep its address range reserved: a forked child
+		 usually still has its own initial stack there, so a DLL that
+		 Windows relocated into that range could not be reloaded after
+		 fork.  Set DeallocationStack correctly. */
+	      VirtualFree (NtCurrentTeb ()->DeallocationStack, 0, MEM_DECOMMIT);
 	      NtCurrentTeb ()->DeallocationStack = allocationbase;
 	    }
 	}
