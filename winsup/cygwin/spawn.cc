@@ -782,8 +782,12 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
       /* Name the handle similarly to proc_subproc. */
       ProtectHandle1 (pi.hProcess, childhProc);
 
-      /* Start the child running for non-cygwin process*/
-      if (!iscygwin () && (c_flags & CREATE_SUSPENDED))
+      /* Start the child running for non-cygwin non-overlay spawn before
+	 attaching or releasing pinfo child (which closes pi.hProcess for
+	 _P_DETACH).  For _P_OVERLAY, publish myself/hExeced and the child's
+	 winpid symlink before resuming so signals arriving right after
+	 startup take the have_execed path instead of being lost. */
+      if (mode != _P_OVERLAY && !iscygwin () && (c_flags & CREATE_SUSPENDED))
 	{
 	  /* Inject a non-inheritable wr_proc_pipe handle into child so that we
 	     can accurately track when the child exits without keeping this
@@ -794,23 +798,28 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	  term_spawn_worker.wait_for_resume_if_necessary (pi);
 	}
 
+      HANDLE old_winpid_hdl;
+      old_winpid_hdl = NULL;
       if (mode == _P_OVERLAY)
 	{
 	  myself->dwProcessId = pi.dwProcessId;
 	  strace.execing = 1;
-	  myself.hProcess = hExeced = pi.hProcess;
-	  HANDLE old_winpid_hdl = myself.shared_winpid_handle ();
+	  old_winpid_hdl = myself.shared_winpid_handle ();
 	  /* We have to create a new winpid symlink on behalf of the child
 	     process. For Cygwin processes we also have to create a reference
 	     in the child. */
 	  myself.create_winpid_symlink ();
 	  if (real_path.iscygexec ())
-	    DuplicateHandle (GetCurrentProcess (),
-			     myself.shared_winpid_handle (),
-			     pi.hProcess, NULL, 0, 0, DUPLICATE_SAME_ACCESS);
-	  NtClose (old_winpid_hdl);
+	    {
+	      DuplicateHandle (GetCurrentProcess (),
+			       myself.shared_winpid_handle (),
+			       pi.hProcess, NULL, 0, 0, DUPLICATE_SAME_ACCESS);
+	      NtClose (old_winpid_hdl);
+	      old_winpid_hdl = NULL;
+	    }
 	  real_path.get_wide_win32_path (myself->progname); // FIXME: race?
 	  sigproc_printf ("new process name %W", myself->progname);
+	  myself.hProcess = hExeced = pi.hProcess;
 	}
       else
 	{
@@ -867,11 +876,24 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	    }
 	}
 
-      /* Start the child running for cygwin process*/
-      if (iscygwin () && (c_flags & CREATE_SUSPENDED))
+      /* Start the child running for cygwin process, or for non-cygwin
+	 _P_OVERLAY now that myself/hExeced and winpid symlink are published. */
+      if (c_flags & CREATE_SUSPENDED)
 	{
-	  ResumeThread (pi.hThread);
-	  strace.write_childpid (pi.dwProcessId);
+	  if (iscygwin ())
+	    {
+	      ResumeThread (pi.hThread);
+	      strace.write_childpid (pi.dwProcessId);
+	    }
+	  else if (mode == _P_OVERLAY)
+	    {
+	      /* Inject a non-inheritable wr_proc_pipe handle into child so
+		 that we can accurately track when the child exits without
+		 keeping this process waiting around for it to exit.  */
+	      DuplicateHandle (GetCurrentProcess (), wr_proc_pipe, pi.hProcess,
+			       NULL, 0, false, DUPLICATE_SAME_ACCESS);
+	      ResumeThread (pi.hThread);
+	    }
 	}
       ForceCloseHandle (pi.hThread);
 
@@ -885,6 +907,16 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	   wait for it to exit in maybe_set_exit_code_from_windows(). */
 	synced = iscygwin () ? sync (pi.dwProcessId, pi.hProcess, INFINITE) : true;
       cygheap->unlock ();
+
+      /* Wait for the resumed non-cygwin _P_OVERLAY child to attach to the
+	 console before dropping the stub's old winpid symlink so another
+	 exiting non-cygwin stub sees no gap in active_non_cygwin_apps_exist().
+	 Running this after cygheap->unlock() also avoids delaying wait_sig if
+	 a signal arrives immediately and resolves paths. */
+      if (mode == _P_OVERLAY && !iscygwin () && (c_flags & CREATE_SUSPENDED))
+	term_spawn_worker.wait_for_resume_if_necessary (pi);
+      if (old_winpid_hdl)
+	NtClose (old_winpid_hdl);
 
       switch (mode)
 	{
@@ -909,15 +941,17 @@ child_info_spawn::worker (const char *prog_arg, const char *const *argv,
 	    __posix_spawn_sem_release (sem, 0);
 	  if (term_spawn_worker.need_cleanup ())
 	    {
-	      LONG prev_sigExeced = sigExeced;
+	      LONG prev_sigExeced = InterlockedOr (&sigExeced, 0);
 	      while (cygwait (pi.hProcess, 100) != WAIT_OBJECT_0)
 		/* If child process does not exit in predetermined time
 		   period, the process does not seem to be terminated by
 		   the signal sigExeced. Therefore, clear sigExeced here. */
-		prev_sigExeced =
-		  InterlockedCompareExchange (&sigExeced, 0, prev_sigExeced);
+		clear_sigExeced_if_idle (prev_sigExeced);
+	      wait_for_exit_process_tree ();
 	      term_spawn_worker.cleanup ();
 	    }
+	  else
+	    wait_for_exit_process_tree ();
 	  /* Make sure that ctrl_c_handler() is not on going. Calling
 	     init_console_handler(false) locks until returning from
 	     ctrl_c_handler(). This insures that setting sigExeced

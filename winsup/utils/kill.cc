@@ -287,12 +287,30 @@ forcekill (pid_t pid, DWORD winpid, int sig, int wait)
 	  return;
 	}
       dwpid = p->dwProcessId;
+      /* Drain fillout_pinfo()'s static winpids snapshot so subsequent
+	 CW_NEXTPID queries in exit_process_tree() enumerate fresh state.
+	 Pass a non-zero PID (1): fillout_pinfo() resets i = 0 when !pid, so
+	 0 | CW_NEXTPID would loop forever. */
+      while (cygwin_internal (CW_GETPINFO_FULL, (pid_t) (1 | CW_NEXTPID)))
+	;
     }
   else
     /* pid is used for printing only after this point */
     pid = dwpid = winpid;
 
-  HANDLE h = OpenProcess (PROCESS_TERMINATE, FALSE, dwpid);
+  DWORD access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+		 | SYNCHRONIZE;
+  HANDLE h = OpenProcess (access, FALSE, dwpid);
+  if (!h && GetLastError () == ERROR_ACCESS_DENIED)
+    {
+      access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+      h = OpenProcess (access, FALSE, dwpid);
+    }
+  if (!h && GetLastError () == ERROR_ACCESS_DENIED)
+    {
+      access = PROCESS_TERMINATE;
+      h = OpenProcess (access, FALSE, dwpid);
+    }
   if (!h)
     {
       if (!wait || GetLastError () != ERROR_INVALID_PARAMETER)
@@ -300,21 +318,9 @@ forcekill (pid_t pid, DWORD winpid, int sig, int wait)
 		 prog_name, (unsigned int) dwpid);
       return;
     }
-  if (!wait || WaitForSingleObject (h, 200) != WAIT_OBJECT_0)
-    {
-      HANDLE cur = GetCurrentProcess (), h2;
-      /* duplicate handle with access rights required for exit_process_tree() */
-      if (DuplicateHandle (cur, h, cur, &h2, PROCESS_CREATE_THREAD |
-			      PROCESS_QUERY_INFORMATION |
-			      PROCESS_VM_OPERATION |
-			      PROCESS_VM_WRITE | PROCESS_VM_READ |
-			      PROCESS_TERMINATE, FALSE, 0))
-      {
-        CloseHandle(h);
-        h = h2;
-      }
-      exit_process_tree (h, 128 + sig);
-    }
+  if (!wait || !(access & SYNCHRONIZE)
+      || WaitForSingleObject (h, 200) != WAIT_OBJECT_0)
+    exit_process_tree (h, 128 + sig);
   CloseHandle (h);
 }
 

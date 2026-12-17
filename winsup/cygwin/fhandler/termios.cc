@@ -858,7 +858,7 @@ void
 fhandler_termios::spawn_worker::wait_for_resume_if_necessary
 			      (PROCESS_INFORMATION &pi)
 {
-  if (is_attaching (myself->dwProcessId) && console_app)
+  if (is_attaching (GetCurrentProcessId ()) && console_app)
     {
       DWORD t0 = GetTickCount ();
       while (GetTickCount () - t0 < 40 && !is_attaching (pi.dwProcessId)

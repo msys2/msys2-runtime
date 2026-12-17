@@ -2,56 +2,48 @@
 #define EXIT_PROCESS_H
 
 /*
- * This file contains functions to terminate a Win32 process, as gently as
- * possible.
+ * This file contains functions to signal or terminate a Win32 process tree
+ * cleanly and safely.
  *
- * If appropriate, we will attempt to emulate a console Ctrl event for the
- * process. Otherwise we will fall back to terminating the process.
+ * As we do not want to export these helpers in the MSYS2 runtime ABI, these
+ * functions are marked as file-local (static).
  *
- * As we do not want to export this function in the MSYS2 runtime, these
- * functions are marked as file-local.
+ * Strategy by signal:
+ * - SIGINT / SIGQUIT: Inject kernel32/kernelbase!CtrlRoutine(CTRL_C_EVENT or
+ *   CTRL_BREAK_EVENT) top-down via getprocaddr*.exe so SetConsoleCtrlHandler()
+ *   callbacks run and parent coordinators can orchestrate child shutdown.
+ *   Never fall through to ExitProcess() or TerminateProcess(): processes that
+ *   catch or ignore Ctrl+C (such as interactive REPLs) must stay alive.
+ * - SIGTERM: Inject CtrlRoutine(CTRL_BREAK_EVENT) top-down first and allow up
+ *   to a 500ms total tree grace period for graceful shutdown, then sweep any
+ *   surviving Win32 processes top-down with TerminateProcess(). Never inject
+ *   ExitProcess(), which runs LdrShutdownProcess()/DllMain concurrently with
+ *   active worker threads and causes loader-lock deadlocks or heap corruption.
+ * - SIGKILL / other fatal signals: Sweep top-down with TerminateProcess().
  *
- * The idea is to inject a thread into the given process that runs either
- * kernel32!CtrlRoutine() (i.e. the work horse of GenerateConsoleCtrlEvent())
- * for SIGINT (Ctrl+C) and SIGQUIT (Ctrl+Break), or ExitProcess() for SIGTERM.
- * This is handled through the console helpers.
+ * All descendant lookups validate GetProcessTimes() creation timestamps
+ * (child_create_time >= parent_create_time) and pin opened Win32 and MSYS2
+ * process HANDLEs (releasing transient _P_OVERLAY stub handles once identified)
+ * across the entire operation to prevent PID-reuse collateral damage.
  *
- * For SIGKILL, we run TerminateProcess() without injecting anything, and this
- * is also the fall-back when the previous methods are unavailable.
- *
- * Note: as kernel32.dll is loaded before any process, the other process and
- * this process will have ExitProcess() at the same address. The same holds
- * true for kernel32!CtrlRoutine(), of course, but it is an internal API
- * function, so we cannot look it up directly. Instead, we launch
- * getprocaddr.exe to find out and inject the remote thread.
- *
- * This function expects the process handle to have the access rights for
- * CreateRemoteThread(): PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
- * PROCESS_VM_OPERATION, PROCESS_VM_WRITE, and PROCESS_VM_READ.
- *
- * The idea for the injected remote thread comes from the Dr Dobb's article "A
- * Safer Alternative to TerminateProcess()" by Andrew Tucker (July 1, 1999),
- * http://www.drdobbs.com/a-safer-alternative-to-terminateprocess/184416547.
- *
- * The idea to use kernel32!CtrlRoutine for the other signals comes from
- * SendSignal (https://github.com/AutoSQA/SendSignal/ and
- * http://stanislavs.org/stopping-command-line-applications-programatically-with-ctrl-c-events-from-net/).
+ * The idea to inject kernel32!CtrlRoutine comes from SendSignal
+ * (https://github.com/AutoSQA/SendSignal/).
  */
 
-#include <math.h>
+#include <limits.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/cygwin.h>
+#include <tlhelp32.h>
+#include <unistd.h>
 #include <wchar.h>
-
-#ifndef __INSIDE_CYGWIN__
-/* To help debugging via kill.exe */
-#define small_printf(...) fprintf (stderr, __VA_ARGS__)
-#endif
 
 static BOOL get_wow (HANDLE process, BOOL &is_wow, USHORT &process_arch);
 static int exit_process_tree (HANDLE main_process, int exit_code);
 
 static BOOL
-kill_via_console_helper (HANDLE process, wchar_t *function_name, int exit_code,
-                         DWORD pid)
+kill_via_console_helper (HANDLE process, const wchar_t *function_name,
+                         int exit_code, DWORD pid, DWORD timeout_ms)
 {
   BOOL is_wow;
   USHORT process_arch;
@@ -81,21 +73,28 @@ kill_via_console_helper (HANDLE process, wchar_t *function_name, int exit_code,
   }
   wchar_t wbuf[PATH_MAX];
 
-  if (cygwin_conv_path (CCP_POSIX_TO_WIN_W, name, wbuf, PATH_MAX)
+  if (cygwin_conv_path (CCP_POSIX_TO_WIN_W, name, wbuf, sizeof (wbuf))
       || GetFileAttributesW (wbuf) == INVALID_FILE_ATTRIBUTES)
-    return FALSE;
+    {
+#ifdef __INSIDE_CYGWIN__
+      sigproc_printf ("console helper %s unavailable for pid %u",
+                      name, (unsigned int) pid);
+#endif
+      return FALSE;
+    }
 
   STARTUPINFOW si = {};
   PROCESS_INFORMATION pi;
-  size_t len = wcslen (wbuf) + 1 /* space */ + wcslen (function_name)
-               + 1 /* space */ + 3 /* exit code */ + 1 /* space */
-               + 10 /* process ID, i.e. DWORD */ + 1 /* NUL */;
-  WCHAR cmd[len + 1];
+  WCHAR cmd[PATH_MAX + 128];
   WCHAR title[] = L"cygwin-console-helper";
   DWORD process_exit;
 
-  swprintf (cmd, len + 1, L"%S %S %d %u", wbuf, function_name, exit_code,
-            pid);
+  int written = swprintf (cmd, sizeof (cmd) / sizeof (*cmd),
+                          L"\"%ls\" %ls %d %u %u", wbuf, function_name,
+                          exit_code, (unsigned int) pid,
+                          (unsigned int) timeout_ms);
+  if (written <= 0 || (size_t) written >= sizeof (cmd) / sizeof (*cmd))
+    return FALSE;
 
   si.cb = sizeof (si);
   si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
@@ -103,21 +102,37 @@ kill_via_console_helper (HANDLE process, wchar_t *function_name, int exit_code,
   si.lpTitle = title;
   si.hStdInput = si.hStdError = si.hStdOutput = INVALID_HANDLE_VALUE;
 
-  /* Create a new hidden process. */
-  if (!CreateProcessW (NULL, cmd, NULL, NULL, TRUE,
+  /* Create a new hidden process without leaking inheritable handles. */
+  if (!CreateProcessW (NULL, cmd, NULL, NULL, FALSE,
                        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, NULL, NULL,
                        &si, &pi))
     {
+#ifdef __INSIDE_CYGWIN__
+      sigproc_printf ("CreateProcessW(%s) failed for pid %u, err %u",
+                      name, (unsigned int) pid, (unsigned int) GetLastError ());
+#endif
       return FALSE;
     }
-  else
-    {
-      /* Wait for the process to complete for 10 seconds */
-      WaitForSingleObject (pi.hProcess, 10000);
-    }
 
-  if (!GetExitCodeProcess (pi.hProcess, &process_exit))
-    process_exit = -1;
+  /* Add 2000ms headroom outside timeout_ms for helper startup, SymInitialize,
+   * and process teardown overhead. */
+  DWORD wait_ms = (timeout_ms <= INFINITE - 2000) ? timeout_ms + 2000 : INFINITE;
+  if (WaitForSingleObject (pi.hProcess, wait_ms) == WAIT_TIMEOUT)
+    {
+#ifdef __INSIDE_CYGWIN__
+      sigproc_printf ("console helper %s timed out for pid %u after %u ms",
+                      name, (unsigned int) pid, (unsigned int) wait_ms);
+#endif
+      TerminateProcess (pi.hProcess, 1);
+      process_exit = 1;
+    }
+  else if (!GetExitCodeProcess (pi.hProcess, &process_exit))
+    process_exit = (DWORD) -1;
+#ifdef __INSIDE_CYGWIN__
+  else if (process_exit != 0)
+    sigproc_printf ("console helper %s exited with %u for pid %u",
+                    name, (unsigned int) process_exit, (unsigned int) pid);
+#endif
 
   CloseHandle (pi.hThread);
   CloseHandle (pi.hProcess);
@@ -221,143 +236,515 @@ get_wow (HANDLE process, BOOL &is_wow, USHORT &process_arch)
   return TRUE;
 }
 
-/**
- * Terminates the process corresponding to the process ID
- *
- * This way of terminating the processes is not gentle: the process gets
- * no chance of cleaning up after itself (closing file handles, removing
- * .lock files, terminating spawned processes (if any), etc).
- */
-static int
-exit_process (HANDLE process, int exit_code)
+struct process_tree_node
 {
-  LPTHREAD_START_ROUTINE address = NULL;
-  DWORD pid = GetProcessId (process), code;
-  int signo = exit_code & 0x7f;
-  switch (signo)
-    {
-    case SIGINT:
-    case SIGQUIT:
-      /* We are not going to kill them but simply say that Ctrl+C
-      is pressed. If the processes want they can exit or else
-      just wait.*/
-      if (kill_via_console_helper (
-              process, L"CtrlRoutine",
-              signo == SIGINT ? CTRL_C_EVENT : CTRL_BREAK_EVENT, pid))
-        return 0;
-      /* fall-through */
-    case SIGTERM:
-      if (kill_via_console_helper (process, L"ExitProcess", exit_code, pid))
-        return 0;
-      break;
-    default:
-      break;
-    }
+  DWORD pid;
+  ULONGLONG create_time;
+  HANDLE process;
+  pid_t cyg_pid;
+};
 
-  return int (TerminateProcess (process, exit_code));
+static BOOL
+get_process_create_time (HANDLE process, ULONGLONG &create_time)
+{
+  FILETIME creation, exit_time, kernel, user;
+  if (!GetProcessTimes (process, &creation, &exit_time, &kernel, &user))
+    return FALSE;
+  ULARGE_INTEGER uli;
+  uli.LowPart = creation.dwLowDateTime;
+  uli.HighPart = creation.dwHighDateTime;
+  create_time = uli.QuadPart;
+  return TRUE;
 }
 
-#include <tlhelp32.h>
-#include <unistd.h>
+static BOOL
+is_process_active (HANDLE process)
+{
+  if (!process)
+    return FALSE;
+  DWORD wait_res = WaitForSingleObject (process, 0);
+  if (wait_res == WAIT_OBJECT_0)
+    return FALSE;
+  if (wait_res == WAIT_TIMEOUT)
+    return TRUE;
+  /* Fallback when process handle lacks SYNCHRONIZE */
+  DWORD code = 0;
+  return !GetExitCodeProcess (process, &code) || code == STILL_ACTIVE;
+}
+
+static pid_t
+resolve_msys_pid (DWORD winpid, bool &has_msys_parent, bool &is_overlay_stub)
+{
+  has_msys_parent = false;
+  is_overlay_stub = false;
+  pid_t cyg_pid = cygwin_winpid_to_pid (winpid);
+  if (cyg_pid <= 0)
+    return -1;
+  DWORD state, proc_winpid;
+#ifdef __INSIDE_CYGWIN__
+  pinfo p (cyg_pid);
+  if (!p)
+    return -1;
+  state = p->process_state;
+  proc_winpid = p->dwProcessId;
+#else
+  /* Iterate to completion with CW_NEXTPID so fillout_pinfo() releases its
+   * internal winpids snapshot instead of leaking _pinfo copies per lookup. */
+  bool found = false;
+  external_pinfo *ep;
+  for (pid_t pid = 0;
+       (ep = (external_pinfo *) cygwin_internal (CW_GETPINFO, pid | CW_NEXTPID));
+       pid = ep->pid)
+    {
+      if (ep->pid == cyg_pid)
+        {
+          state = ep->process_state;
+          proc_winpid = ep->dwProcessId;
+          found = true;
+        }
+    }
+  if (!found)
+    return -1;
+#endif
+  if (proc_winpid != winpid)
+    {
+      /* Brief _P_OVERLAY window in spawn.cc after myself->dwProcessId is
+       * updated to the child's WinPID (for both Cygwin and non-Cygwin execs)
+       * but before NtClose(old_winpid_hdl) removes the stub's winpid.<pid>
+       * symlink; avoids double-signaling and complements has_msys_parent. */
+      is_overlay_stub = true;
+      return -1;
+    }
+  if (state & PID_NOTCYGWIN)
+    {
+      has_msys_parent = true;
+      return -1;
+    }
+  if (state & PID_CYGPARENT)
+    has_msys_parent = true;
+  return cyg_pid;
+}
+
+static void
+wait_for_nodes (const process_tree_node *nodes, int start_idx,
+                int len, DWORD max_wait_ms, bool include_msys)
+{
+  if (max_wait_ms == 0 || start_idx >= len)
+    return;
+
+  ULONGLONG deadline = GetTickCount64 () + max_wait_ms;
+  int idx = start_idx;
+  while (idx < len)
+    {
+      HANDLE batch[MAXIMUM_WAIT_OBJECTS];
+      DWORD count = 0;
+      while (idx < len && count < MAXIMUM_WAIT_OBJECTS)
+        {
+          if ((include_msys || nodes[idx].cyg_pid <= 0) && nodes[idx].process
+              && is_process_active (nodes[idx].process))
+            batch[count++] = nodes[idx].process;
+          idx++;
+        }
+      if (count == 0)
+        continue;
+
+      ULONGLONG now = GetTickCount64 ();
+      if (now >= deadline)
+        break;
+      DWORD rem = (DWORD) (deadline - now);
+      if (WaitForMultipleObjects (count, batch, TRUE, rem) == WAIT_FAILED)
+        {
+          for (DWORD j = 0; j < count; j++)
+            {
+              now = GetTickCount64 ();
+              if (now >= deadline)
+                break;
+              WaitForSingleObject (batch[j], (DWORD) (deadline - now));
+            }
+        }
+    }
+}
+
+static int
+terminate_win32_nodes (const process_tree_node *nodes, int len, int exit_code)
+{
+  int ret = 0;
+  bool any_terminated = false;
+  for (int i = 0; i < len; i++)
+    {
+      if (nodes[i].cyg_pid <= 0 && is_process_active (nodes[i].process))
+        {
+          if (TerminateProcess (nodes[i].process, exit_code))
+            {
+              any_terminated = true;
+#ifdef __INSIDE_CYGWIN__
+              sigproc_printf ("TerminateProcess(pid %u, %d)",
+                              (unsigned int) nodes[i].pid, exit_code);
+#endif
+            }
+          else
+            {
+              DWORD err = GetLastError ();
+              if (is_process_active (nodes[i].process))
+                {
+#ifdef __INSIDE_CYGWIN__
+                  sigproc_printf ("TerminateProcess(pid %u) failed, err %u",
+                                  (unsigned int) nodes[i].pid,
+                                  (unsigned int) err);
+#else
+                  (void) err;
+#endif
+                  ret = -1;
+                }
+            }
+        }
+    }
+  if (any_terminated)
+    wait_for_nodes (nodes, 0, len, 500, false);
+  return ret;
+}
 
 /**
- * Terminates the process corresponding to the process ID and all of its
- * directly and indirectly spawned subprocesses using the
- * TerminateProcess() function.
+ * Signals or terminates the process corresponding to main_process and all of
+ * its directly and indirectly spawned subprocesses in top-down order.
  */
 static int
 exit_process_tree (HANDLE main_process, int exit_code)
 {
-  HANDLE snapshot = CreateToolhelp32Snapshot (TH32CS_SNAPPROCESS, 0);
-  PROCESSENTRY32 entry;
-  DWORD pids[16384];
-  int max_len = sizeof (pids) / sizeof (*pids), i, len, ret = 0;
-  DWORD pid = GetProcessId (main_process);
   int signo = exit_code & 0x7f;
-
-  pids[0] = pid;
-  len = 1;
-
-  /*
-   * Even if Process32First()/Process32Next() seem to traverse the
-   * processes in topological order (i.e. parent processes before
-   * child processes), there is nothing in the Win32 API documentation
-   * suggesting that this is guaranteed.
-   *
-   * Therefore, run through them at least twice and stop when no more
-   * process IDs were added to the list.
-   */
-  for (;;)
+  DWORD root_pid = GetProcessId (main_process);
+  const int max_cap = 16384;
+  int cap = 256;
+  HANDLE heap = GetProcessHeap ();
+  process_tree_node *nodes = root_pid
+    ? (process_tree_node *) HeapAlloc (heap, 0,
+                                       cap * sizeof (process_tree_node))
+    : NULL;
+  if (!nodes)
     {
-      memset (&entry, 0, sizeof (entry));
-      entry.dwSize = sizeof (entry);
+      if (signo == SIGINT || signo == SIGQUIT)
+        return -1;
+      return TerminateProcess (main_process, exit_code) ? 0 : -1;
+    }
 
-      if (!Process32First (snapshot, &entry))
-        break;
+  ULONGLONG root_create_time = 0;
+  BOOL have_root_time = get_process_create_time (main_process, root_create_time);
 
-      int orig_len = len;
-      do
+  /* nodes[0] skips resolve_msys_pid(): the root is either a captive Win32 child
+   * from exceptions.cc or an explicit kill -f target. */
+  nodes[0].pid = root_pid;
+  nodes[0].create_time = root_create_time;
+  nodes[0].process = main_process;
+  nodes[0].cyg_pid = -1;
+  int len = 1;
+  int i, ret = 0;
+
+  HANDLE snapshot = CreateToolhelp32Snapshot (TH32CS_SNAPPROCESS, 0);
+  if (snapshot != INVALID_HANDLE_VALUE)
+    {
+      PROCESSENTRY32 entry;
+      DWORD self_pid = GetCurrentProcessId ();
+
+      /*
+       * Even if Process32First()/Process32Next() seem to traverse the
+       * processes in topological order (i.e. parent processes before
+       * child processes), there is nothing in the Win32 API documentation
+       * suggesting that this is guaranteed.
+       *
+       * Therefore, run through them at least twice and stop when no more
+       * process nodes were added to the list. Because nodes[0] is root_pid
+       * and children are only appended after their parent is already present,
+       * nodes[0 .. len - 1] is guaranteed to be topologically ordered
+       * (parents before children).
+       */
+      bool stop_scan = false;
+      for (;;)
         {
-          /**
-           * Look for the parent process ID in the list of pids to kill, and if
-           * found, add it to the list.
-           */
-          for (i = len - 1; i >= 0; i--)
+          memset (&entry, 0, sizeof (entry));
+          entry.dwSize = sizeof (entry);
+
+          if (!Process32First (snapshot, &entry))
+            break;
+
+          int orig_len = len;
+          do
             {
-              if (pids[i] == entry.th32ProcessID)
-                break;
-              if (pids[i] != entry.th32ParentProcessID)
+              /* Skip PID 0 (System Idle) and self_pid so kill -f does not
+               * target itself if descended from root_pid. */
+              if (entry.th32ProcessID == 0 || entry.th32ProcessID == self_pid)
                 continue;
 
-              /* We found a process to kill; is it an MSYS2 process? */
-              pid_t cyg_pid = cygwin_winpid_to_pid (entry.th32ProcessID);
-              if (cyg_pid > -1)
+              bool already_added = false;
+              int parent_idx = -1;
+              for (i = 0; i < len; i++)
                 {
-                  if (cyg_pid == getpgid (cyg_pid))
-                    kill (cyg_pid, signo);
-                  break;
+                  if (nodes[i].pid == entry.th32ProcessID)
+                    {
+                      already_added = true;
+                      break;
+                    }
+                  if (nodes[i].pid == entry.th32ParentProcessID)
+                    parent_idx = i;
                 }
-              pids[len++] = entry.th32ProcessID;
-              break;
+
+              if (already_added || parent_idx < 0)
+                continue;
+
+              HANDLE hchild = OpenProcess (
+                  PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+                      | SYNCHRONIZE,
+                  FALSE, entry.th32ProcessID);
+              if (!hchild && GetLastError () == ERROR_ACCESS_DENIED)
+                hchild = OpenProcess (
+                    PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    FALSE, entry.th32ProcessID);
+              if (!hchild && GetLastError () == ERROR_ACCESS_DENIED)
+                hchild = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION,
+                                      FALSE, entry.th32ProcessID);
+              if (!hchild)
+                continue;
+
+              /* Reject stale th32ParentProcessID matches caused by PID reuse */
+              ULONGLONG child_create_time = 0;
+              if (!get_process_create_time (hchild, child_create_time)
+                  || ((parent_idx > 0 || have_root_time)
+                      && child_create_time < nodes[parent_idx].create_time))
+                {
+                  CloseHandle (hchild);
+                  continue;
+                }
+
+              if (len == cap)
+                {
+                  if (cap >= max_cap)
+                    {
+                      CloseHandle (hchild);
+                      stop_scan = true;
+                      break;
+                    }
+                  int new_cap = cap * 2;
+                  if (new_cap > max_cap)
+                    new_cap = max_cap;
+                  process_tree_node *grown = (process_tree_node *)
+                    HeapReAlloc (heap, 0, nodes,
+                                 new_cap * sizeof (process_tree_node));
+                  if (!grown)
+                    {
+                      CloseHandle (hchild);
+                      stop_scan = true;
+                      break;
+                    }
+                  nodes = grown;
+                  cap = new_cap;
+                }
+
+              /* Is this descendant an MSYS2 process?
+               * Note that MSYS2 also creates pinfo entries (flagged with
+               * PID_NOTCYGWIN) and winpid.<pid> symlinks for native Win32
+               * children it spawns. Those children must be treated as native
+               * Win32 nodes so they receive CtrlRoutine / TerminateProcess.
+               * Furthermore, if an MSYS2 parent spawned this child (Win32 or
+               * MSYS2) via _P_OVERLAY (execve), the MSYS2 stub transferred its
+               * winpid symlink to the child (leaving nodes[parent_idx].cyg_pid
+               * == -1); release nodes[parent_idx].process so the stub is not
+               * killed before its captive child exits. */
+              bool has_msys_parent = false;
+              bool is_overlay_stub = false;
+              pid_t cyg_pid = resolve_msys_pid (entry.th32ProcessID,
+                                                has_msys_parent,
+                                                is_overlay_stub);
+              /* parent_idx > 0 preserves caller-owned nodes[0].process
+               * (main_process). Keeping nodes[parent_idx].pid after closing its
+               * handle is safe because the Toolhelp snapshot is point-in-time
+               * and child_create_time guards against PID reuse. */
+              if (has_msys_parent && parent_idx > 0
+                  && nodes[parent_idx].cyg_pid <= 0
+                  && nodes[parent_idx].process)
+                {
+                  CloseHandle (nodes[parent_idx].process);
+                  nodes[parent_idx].process = NULL;
+                }
+              if (is_overlay_stub)
+                {
+                  CloseHandle (hchild);
+                  hchild = NULL;
+                }
+
+              /* Keep hchild open for Win32 and MSYS2 nodes so Windows cannot
+               * recycle PIDs mid-sweep and stage-2 settle can wait on both. */
+              nodes[len].pid = entry.th32ProcessID;
+              nodes[len].create_time = child_create_time;
+              nodes[len].process = hchild;
+              nodes[len].cyg_pid = cyg_pid;
+              len++;
             }
-        }
-      while (len < max_len && Process32Next (snapshot, &entry));
+          while (len < max_cap && Process32Next (snapshot, &entry));
 
-      if (orig_len == len || len >= max_len)
-        break;
+          if (stop_scan || orig_len == len || len >= max_cap)
+            break;
+        }
+
+      CloseHandle (snapshot);
     }
 
-  CloseHandle (snapshot);
-
-  for (i = len - 1; i >= 0; i--)
+  switch (signo)
     {
-      HANDLE process;
+    case SIGINT:
+    case SIGQUIT:
+      {
+        DWORD ctrl_event = (signo == SIGINT) ? CTRL_C_EVENT : CTRL_BREAK_EVENT;
+        const DWORD helper_timeout_ms = 5000;
+        const DWORD coordinator_grace_ms = 200;
 
-      if (!i)
-        process = main_process;
-      else
-        {
-          process = OpenProcess (
-              PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION
-                  | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
-              FALSE, pids[i]);
-          if (!process)
-            process = OpenProcess (
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-                FALSE, pids[i]);
-        }
-      DWORD code;
+        BOOL root_signaled = FALSE;
+        if (is_process_active (nodes[0].process))
+          {
+            root_signaled = kill_via_console_helper (nodes[0].process,
+                                                     L"CtrlRoutine",
+                                                     ctrl_event, nodes[0].pid,
+                                                     helper_timeout_ms);
+            if (!root_signaled && is_process_active (nodes[0].process))
+              ret = -1;
+          }
 
-      if (process
-          && (!GetExitCodeProcess (process, &code) || code == STILL_ACTIVE))
-        {
-          if (!exit_process (process, exit_code))
-            ret = -1;
-        }
-      if (process && process != main_process)
-        CloseHandle (process);
+        /* Two-stage settle: wait up to coordinator_grace_ms for nodes[0] (even
+         * when len == 1 so quick async exits are observed before clearing
+         * sigExeced), and if it exits, give all descendants (Win32 and MSYS2)
+         * up to another coordinator_grace_ms to finish coordinator-initiated
+         * shutdown. */
+        if (root_signaled)
+          {
+            WaitForSingleObject (nodes[0].process, coordinator_grace_ms);
+            if (len > 1 && !is_process_active (nodes[0].process))
+              wait_for_nodes (nodes, 1, len, coordinator_grace_ms, true);
+          }
+
+        for (i = 1; i < len; i++)
+          {
+            if (nodes[i].cyg_pid > 0)
+              {
+                if (is_process_active (nodes[i].process))
+                  kill (nodes[i].cyg_pid, signo);
+              }
+            else if (is_process_active (nodes[i].process))
+              {
+                kill_via_console_helper (nodes[i].process, L"CtrlRoutine",
+                                         ctrl_event, nodes[i].pid,
+                                         helper_timeout_ms);
+              }
+          }
+        break;
+      }
+
+    case SIGTERM:
+      {
+        const DWORD term_grace_ms = 500;
+        const DWORD coordinator_grace_ms = 200;
+
+        /* Phase 1: Top-down graceful shutdown within shared 500ms post-signal
+         * grace budget (CtrlRoutine(CTRL_BREAK_EVENT) for Win32 nodes, POSIX
+         * SIGTERM for MSYS2 descendants). */
+        ULONGLONG deadline = 0;
+        bool deadline_set = false;
+        bool any_signaled = false;
+
+        for (i = 0; i < len; i++)
+          {
+            if (nodes[i].cyg_pid > 0)
+              {
+                if (is_process_active (nodes[i].process))
+                  kill (nodes[i].cyg_pid, signo);
+                continue;
+              }
+            if (!is_process_active (nodes[i].process))
+              continue;
+
+            DWORD helper_wait = term_grace_ms;
+            if (deadline_set)
+              {
+                ULONGLONG now = GetTickCount64 ();
+                /* Continue rather than break so later MSYS2 descendants in
+                 * nodes[] still receive kill(). */
+                if (now >= deadline)
+                  continue;
+                helper_wait = (DWORD) (deadline - now);
+              }
+
+            ULONGLONG call_start = GetTickCount64 ();
+            BOOL ok = kill_via_console_helper (nodes[i].process, L"CtrlRoutine",
+                                               CTRL_BREAK_EVENT, nodes[i].pid,
+                                               helper_wait);
+            if (ok)
+              any_signaled = true;
+            if (!deadline_set)
+              {
+                /* Start the 500ms post-signal grace budget on the first active
+                 * Win32 node; if injection failed, count elapsed time since
+                 * call_start so remaining descendants still receive the rest of
+                 * the 500ms grace window. */
+                deadline = (ok ? GetTickCount64 () : call_start) + term_grace_ms;
+                deadline_set = true;
+              }
+
+            /* Coordinator-first two-stage settle wait: when descendants exist,
+             * give nodes[0] up to coordinator_grace_ms (200ms) to handle
+             * CTRL_BREAK_EVENT, and if it exits, give descendants a capped
+             * settle window to finish coordinator-initiated shutdown before
+             * signaling children, while preserving budget within
+             * term_grace_ms (500ms). */
+            if (ok && i == 0 && len > 1)
+              {
+                ULONGLONG now = GetTickCount64 ();
+                if (now < deadline)
+                  {
+                    DWORD first_wait = (DWORD) (deadline - now);
+                    if (first_wait > coordinator_grace_ms)
+                      first_wait = coordinator_grace_ms;
+                    WaitForSingleObject (nodes[0].process, first_wait);
+                  }
+                if (!is_process_active (nodes[0].process))
+                  {
+                    now = GetTickCount64 ();
+                    if (now < deadline)
+                      {
+                        DWORD settle = (DWORD) (deadline - now);
+                        if (settle > coordinator_grace_ms)
+                          settle = coordinator_grace_ms;
+                        wait_for_nodes (nodes, 1, len, settle, true);
+                      }
+                  }
+              }
+          }
+
+        if (any_signaled && deadline_set)
+          {
+            ULONGLONG now = GetTickCount64 ();
+            if (now < deadline)
+              wait_for_nodes (nodes, 0, len, (DWORD) (deadline - now), false);
+          }
+
+        /* Phase 2: Top-down forced TerminateProcess sweep of any survivors */
+        ret = terminate_win32_nodes (nodes, len, exit_code);
+        break;
+      }
+
+    default:
+      {
+        for (i = 0; i < len; i++)
+          {
+            if (nodes[i].cyg_pid > 0 && is_process_active (nodes[i].process))
+              kill (nodes[i].cyg_pid, signo);
+          }
+        ret = terminate_win32_nodes (nodes, len, exit_code);
+        break;
+      }
     }
 
+  for (i = 1; i < len; i++)
+    if (nodes[i].process)
+      CloseHandle (nodes[i].process);
+
+  HeapFree (heap, 0, nodes);
   return ret;
 }
 

@@ -58,6 +58,35 @@ extern uint8_t _sigbe;
 extern uint8_t _sigdelayed_end;
 
 static BOOL ctrl_c_handler (DWORD);
+/* Synchronizes sigExeced and descendant teardown while wait_sig runs
+   exit_process_tree() for a captive non-Cygwin child:
+   - clear_sigExeced_if_idle() uses TryAcquireSRWLockExclusive() (Windows 7+;
+     Cygwin 3.5+ requires Windows 8.1+) so spawn.cc's 100ms cygwait loop never
+     clears sigExeced concurrently with exit_process_tree() and never blocks.
+   - wait_for_exit_process_tree() blocks spawn.cc and
+     pinfo::maybe_set_exit_code_from_windows() after ch_spawn exits until
+     wait_sig finishes updating sigExeced and sweeping descendants. */
+static NO_COPY SRWLOCK exit_tree_lock = SRWLOCK_INIT;
+
+void
+clear_sigExeced_if_idle (LONG &prev_sigExeced)
+{
+  if (TryAcquireSRWLockExclusive (&exit_tree_lock))
+    {
+      prev_sigExeced =
+	InterlockedCompareExchange (&sigExeced, 0, prev_sigExeced);
+      ReleaseSRWLockExclusive (&exit_tree_lock);
+    }
+  else
+    prev_sigExeced = 0;
+}
+
+void
+wait_for_exit_process_tree ()
+{
+  AcquireSRWLockExclusive (&exit_tree_lock);
+  ReleaseSRWLockExclusive (&exit_tree_lock);
+}
 
 static const struct
 {
@@ -1194,7 +1223,7 @@ ctrl_c_handler (DWORD type)
   if (ch_spawn.set_saw_ctrl_c ())
     {
       if (myself->process_state & PID_NOTCYGWIN)
-	sigExeced = SIGINT;
+	InterlockedExchange (&sigExeced, SIGINT);
       return TRUE;
     }
 
@@ -1688,7 +1717,23 @@ dosig:
           sigproc_printf ("terminating captive process");
           if (::cygheap->ctty)
 	    ::cygheap->ctty->cleanup_before_exit ();
-          rc = exit_process_tree (ch_spawn, 128 + (sigExeced = si.si_signo));
+          AcquireSRWLockExclusive (&exit_tree_lock);
+          InterlockedExchange (&sigExeced, si.si_signo);
+          /* Intentionally leave rc at 1 (from initialization above) rather than
+             assigning exit_process_tree()'s 0/-1 return: sigproc.cc removes a
+             queued signal only when q->process() > 0, so rc = 0 caused SIGINT
+             to stay in sigq and be re-delivered in a loop. */
+          int exit_res = exit_process_tree (ch_spawn, 128 + si.si_signo);
+          if (WaitForSingleObject (ch_spawn, 0) == WAIT_OBJECT_0)
+            InterlockedExchange (&sigExeced, si.si_signo);
+          else if (si.si_signo == SIGINT || si.si_signo == SIGQUIT
+                   || exit_res != 0)
+            /* Interactive Win32 targets (such as REPLs) may catch Ctrl+C /
+               Ctrl+Break and stay alive, or termination may have failed; clear
+               sigExeced so a later normal ExitProcess(0) reports WIFEXITED(0)
+               rather than WIFSIGNALED. */
+            InterlockedExchange (&sigExeced, 0);
+          ReleaseSRWLockExclusive (&exit_tree_lock);
           goto done;
         }
     }
