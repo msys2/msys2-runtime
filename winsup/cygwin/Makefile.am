@@ -709,7 +709,7 @@ maintainer-clean-local:
 
 man_MANS = regex/regex.3 regex/regex.7
 
-install-exec-hook: install-libs
+install-exec-local: install-libs
 install-data-local: install-headers install-ldif
 
 install-libs: install-toollibDATA
